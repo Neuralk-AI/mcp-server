@@ -260,13 +260,29 @@ passed inline to a tool call. (Predictions too large to return inline are cached
 served once via a single-use download link.)
 
 Two ways to predict:
-1. predict(dataset_key=...) — the recommended path. The dataset has already been uploaded directly to \
-Neuralk (returning a dataset_id) by a client/code-execution step or by upload_data. The data never \
-passes through this server or the conversation.
-2. predict_from_data(data=..., target_column=...) — convenience path for SMALL datasets only. Pass the \
-CSV content inline as a string; the server builds the upload archive and predicts in one call. The \
-data travels through the tool call, so keep it small (thousands of rows at most). For anything larger, \
-upload directly to Neuralk and use predict(dataset_key=...).
+1. create_upload -> complete_upload -> predict(dataset_key=...) — the default whenever you can run \
+code. You fetch or read the data inside code execution, upload it straight to Neuralk's storage, and \
+only IDs and results pass through the conversation. It takes seconds at any size.
+2. predict_from_data(data=..., target_column=...) — only for data that is already in the conversation \
+and small (roughly 200 rows or 20 KB of CSV). Every character you pass is output you have to generate, \
+so a 1,000-row table takes minutes and tens of thousands of tokens.
+
+Choosing a path:
+- If the data is a file (attached, on disk) or reachable by URL, and you have code execution, use path \
+1. Do not read the rows into the conversation first.
+- Google Sheets: do not page through the sheet with a spreadsheet connector and re-type the rows. In \
+code execution, download the tab as CSV from \
+https://docs.google.com/spreadsheets/d/<spreadsheet_id>/export?format=csv&gid=<gid> (this needs the \
+sheet to be viewable by link; if the download returns a sign-in page, ask the user to share it that \
+way, or to attach the CSV), then use path 1.
+- Use predict_from_data with more than ~200 rows only when there is no code execution, and tell the \
+user it will be slow.
+- When a table has some rows with a blank target, those are usually the rows to predict, and the \
+labelled rows are the context.
+- Keep identifiers (e.g. a customer ID) out of the features, keep them in your code environment, and \
+join the predictions back to them there.
+- Results: set max_predictions low (e.g. 20) and fetch the full predictions CSV from download_url in \
+code execution, rather than returning thousands of probabilities inline.
 
 IMPORTANT — context selection:
 Seldon learns from the context examples you provide, similar to few-shot prompting. The context should \
@@ -562,16 +578,23 @@ async def predict(
 ) -> str:
     """Run inference on a dataset already uploaded to Neuralk's prediction API.
 
-    This is the recommended path: the dataset is uploaded directly to Neuralk
-    (returning a dataset_id) by a client/code-execution step or by upload_data;
-    this server only references it. No data passes through the server here.
+    The last step of the recommended path (create_upload -> complete_upload ->
+    predict): the dataset is uploaded directly to Neuralk by a code-execution
+    step or by upload_data; this server only references it. No data passes
+    through the server here.
+
+    The response includes download_url, a single-use link (valid 5 minutes) to
+    the full predictions as CSV, in the same row order as X_test. Prefer
+    fetching it in code execution and joining it to your row identifiers there.
 
     Args:
         dataset_key: The dataset_id returned by Neuralk's upload API (or upload_data).
         label_classes: Optional ordered class labels used to decode integer-coded
             predictions back to the original labels (returned by upload_data).
-        max_predictions: Max predictions to return inline (default 5000). The full
-            count is always reported as num_predictions; raise this to return more.
+        max_predictions: Max predictions to return inline (default 5000). Set it
+            low (e.g. 20, or 0) when you will use download_url; every returned
+            prediction costs context. The full count is always reported as
+            num_predictions.
     """
     config = _get_config(ctx)
     req_key = _get_request_api_key(ctx)
@@ -620,12 +643,20 @@ async def predict_from_data(
     dataset_name: str = "inline",
     max_predictions: int = DEFAULT_MAX_INLINE_PREDICTIONS,
 ) -> str:
-    """Predict from inline CSV data (SMALL datasets only).
+    """Predict from inline CSV data (SMALL data already in the conversation only).
 
     Pass the labeled data as CSV text; the server encodes it into the upload
-    archive, uploads it to Neuralk, and returns predictions. The data travels
-    through this tool call, so keep it small — for larger data, upload directly
-    to Neuralk and use predict(dataset_key=...).
+    archive, uploads it to Neuralk, and returns predictions. Use this when the
+    rows are already in the conversation and there are roughly 200 or fewer
+    (about 20 KB of CSV). Every character you pass here is output you must
+    generate: a 1,000-row table takes several minutes and tens of thousands of
+    tokens, and copying rows by hand risks transcription errors.
+
+    Do NOT read a spreadsheet, database or file through another tool just to
+    re-type its rows here. If the data is a file or reachable by URL (including
+    a Google Sheets CSV export link) and you have code execution, use
+    create_upload instead. Use this tool for larger data only when there is no
+    code execution, and warn the user it will be slow.
 
     Args:
         data: Labeled context data as CSV text.
@@ -781,8 +812,15 @@ async def upload_data(
 async def create_upload(ctx: Context, num_parts: int = 1) -> str:
     """Begin a presigned upload to Neuralk and return URL(s) to upload bytes to.
 
-    Use this to upload a real FILE without the data passing through this server or
-    the conversation. The Neuralk API key stays on the server — the returned
+    The default way to predict whenever you have code execution, at any data
+    size. Use it for attached files, files on disk, and data you can download
+    by URL, such as a Google Sheet tab exported as CSV
+    (https://docs.google.com/spreadsheets/d/<id>/export?format=csv&gid=<gid>;
+    the sheet must be viewable by link). Fetch the data inside code execution
+    rather than reading it into the conversation.
+
+    It uploads the data without it passing through this server or the
+    conversation. The Neuralk API key stays on the server — the returned
     presigned URLs require NO key. Flow: call this, build the tar+zstd archive and
     PUT it to the returned url(s) (capturing each ETag), then call complete_upload,
     then predict(dataset_key). See the `drop_and_predict` prompt for the full recipe.
@@ -926,6 +964,9 @@ elif y_raw.dtype.kind in "OUS":           # string labels -> integer codes
 else:
     y, label_classes = y_raw.astype(np.int64), None
 
+# If some rows have a blank target, those are usually the rows to predict: use them
+# as X_test and the labelled rows as X_train, instead of the random holdout below.
+# Drop identifier columns (e.g. a customer ID) from X and keep them to join results.
 # hold out a RANDOM subset to predict on; train on the rest. Shuffling avoids the
 # order bias of taking the first rows. Note: feature encoding here (pd.get_dummies)
 # is simpler than the server's predict_from_data path (skrub TableVectorizer), so
