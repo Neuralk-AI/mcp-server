@@ -102,6 +102,26 @@ A request without credentials is answered `401` with an OAuth challenge,
 which is how a client knows to sign in. A rejected or revoked key is reported
 by the tool call with the reason.
 
+### Claude's code execution: allow `mcp.neuralk.ai`
+
+Tool calls go through the connector and need nothing more. Two requests are
+sent by code Claude runs in its sandbox instead, which is what keeps a file
+out of the conversation:
+
+- the `PUT` of the file to the URL `create_upload` returns,
+- the `GET` of the download link of a large prediction set.
+
+Both are on `mcp.neuralk.ai`, and Claude's sandbox only reaches the hosts on
+its network allowlist: package registries, unless someone added more. On a
+Team or Enterprise plan an Owner adds the host once, in **Organization
+settings → Capabilities → Code execution and file creation**: network egress
+to package managers and specific domains, with `mcp.neuralk.ai` in the list.
+
+Without it the upload stops on a DNS or connection error. `create_upload`
+names the host it needs (`upload_host`), so the assistant can say what to
+allow, and `predict_from_data` and `upload_data` work regardless: they take
+the CSV inline, through the tool call.
+
 ## Tools
 
 | Tool | What it does |
@@ -109,7 +129,7 @@ by the tool call with the reason.
 | `predict(dataset_key, label_classes?, max_predictions?)` | Run inference on a dataset already uploaded to Neuralk. The recommended path: no data passes through the server. |
 | `predict_from_data(data, target_column, ...)` | Predict from CSV text passed inline. Small datasets only (thousands of rows): the data travels through the tool call. |
 | `upload_data(data, target_column, ..., ttl_days?)` | Upload inline CSV once and get a `dataset_id` to predict on many times (e.g. to compare models). |
-| `create_upload(num_parts?)` | Start a presigned upload: returns URL(s) to `PUT` a real file to, directly to Neuralk's storage, without the key and without the data passing through the server. The answer is self-describing (archive spec + a ready-to-run recipe). |
+| `create_upload(num_parts?)` | Start a presigned upload: returns URL(s) to `PUT` a real file to, on its way to Neuralk's storage without the key and without the data passing through the server or the conversation. The answer is self-describing (archive spec, a ready-to-run recipe, and `upload_host`, the host the `PUT` goes to). |
 | `complete_upload(upload_id, dataset_key, parts)` | Finalize a presigned upload; the `dataset_key` then goes to `predict`. |
 | `list_models()` | The three Seldon variants: `seldon-flash` (speed), `seldon-small` (balanced, default), `seldon-large` (accuracy). |
 
@@ -174,7 +194,10 @@ and neither is OAuth sign-in: leave `SELDON_OAUTH_SECRET` unset.
 
 [`deploy/helm/seldon-mcp`](deploy/helm/seldon-mcp) is the chart, and
 [`deploy/README.md`](deploy/README.md) the runbook of the Neuralk deployment
-(registry, DNS, certificate, verification).
+(registry, DNS, certificate, verification). Its `uploadRelay` puts the
+presigned uploads on the server's own host, so a sandbox with a network
+allowlist has one host to allow: the nginx ingress passes them on to the
+storage, the server never reads them.
 
 ## Configuration
 
@@ -185,6 +208,7 @@ Environment variables, or a `.env` file next to the process:
 | `NEURALK_API_KEY` | unset | Server-level key, the fallback when a request carries none. Unset in hosted mode. |
 | `REQUIRE_CLIENT_API_KEY` | `false` | Hosted mode: refuse tool calls without a client key (`401`); never use the server's key on a client's behalf. Discovery (`initialize`, `tools/list`) stays open unless OAuth sign-in is on. |
 | `SELDON_PUBLIC_URL` | unset | Public base URL the download links are built from (`https://mcp.neuralk.ai`). Empty = each request's own URL. |
+| `SELDON_UPLOAD_RELAY_TARGET` | unset | The storage address the prediction API presigns for, endpoint and bucket (`https://s3.fr-par.scw.cloud/<bucket>`), when a relay in front of the server passes `PUT <SELDON_PUBLIC_URL>/<bucket>/...` on to it: `create_upload` then returns URLs on the public address. Set by the chart's `uploadRelay`. Needs `SELDON_PUBLIC_URL`. |
 | `NEURALK_PREDICTION_URL` | `https://api.prediction.neuralk-ai.com` | The prediction API, which also validates keys (`/api/v1/auth/whoami`). |
 | `SELDON_DEFAULT_MODEL` | `seldon-small` | Model when a tool call names none. |
 | `SELDON_UPLOAD_TTL_DAYS` | unset (Neuralk default, 90) | Retention of datasets uploaded by `upload_data`: 1, 7, 30 or 90. |

@@ -158,6 +158,36 @@ jobs:
           test "$code" = "201" || fail "expected 201 from /register, got $code"
           docker rm -f mcp-oauth
 
+      - name: With the upload relay on, the server lets a PUT through its gate and nothing else
+        # The relay's settings are taken from the chart, rendered with
+        # uploadRelay on: a variable the server does not read would leave the
+        # gate shut, and every upload through the relay answered 403.
+        run: |
+          read -r -a ENVS <<< "$(helm template seldon-mcp deploy/helm/seldon-mcp -f deploy/helm/seldon-mcp/values-neuralk.yaml \
+            --set uploadRelay.enabled=true --set uploadRelay.endpoint=s3.example.test --set uploadRelay.bucket=uploads \
+            | python3 -c '
+          import sys, yaml
+          for doc in yaml.safe_load_all(sys.stdin):
+              if doc and doc.get("kind") == "Deployment":
+                  for e in doc["spec"]["template"]["spec"]["containers"][0]["env"]:
+                      if e["name"] in ("SELDON_PUBLIC_URL", "SELDON_UPLOAD_RELAY_TARGET"):
+                          print("-e", e["name"] + "=" + e["value"], end=" ")
+          ')"
+          echo "chart environment: ${ENVS[*]}"
+          docker run -d --name mcp-relay -p 8002:8000 --read-only --tmpfs /tmp --user 10001:10001 \
+            -e REQUIRE_CLIENT_API_KEY=true "${ENVS[@]}" seldon-mcp:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8002/healthz && break
+            sleep 1
+          done
+          fail() { echo "$1"; docker logs mcp-relay; exit 1; }
+          gate() { curl -s -o /dev/null -w '%{http_code}' -H "X-Original-Method: $1" http://127.0.0.1:8002/upload-relay/check; }
+          test "$(gate PUT)" = "204" || fail "expected 204 for a PUT at the relay's gate, got $(gate PUT)"
+          for method in GET HEAD DELETE POST; do
+            test "$(gate $method)" = "403" || fail "expected 403 for $method at the relay's gate, got $(gate $method)"
+          done
+          docker rm -f mcp-relay
+
   helm:
     # The chart renders with the production values, and lints clean.
     runs-on: ubuntu-latest
@@ -182,4 +212,25 @@ jobs:
           if helm template seldon-mcp deploy/helm/seldon-mcp --set replicaCount=2 > /dev/null 2>&1; then
             echo "chart rendered two replicas with pod-local downloads"; exit 1
           fi
+
+      - name: The upload relay renders, and only for one bucket of a named storage
+        run: |
+          chart=deploy/helm/seldon-mcp
+          prod="-f $chart/values-neuralk.yaml"
+          relay="--set uploadRelay.enabled=true --set uploadRelay.endpoint=s3.example.test --set uploadRelay.bucket=uploads"
+          helm lint $chart $prod $relay
+          out=$(helm template seldon-mcp $chart -n seldon-mcp $prod $relay --set uploadRelay.caSecret=seldon-mcp/storage-ca)
+          # The Ingress path and the server's setting must describe the same address.
+          echo "$out" | grep -q 'path: /uploads/$' || { echo "relay path is not the bucket's prefix"; exit 1; }
+          echo "$out" | grep -q 'value: "https://s3.example.test/uploads"' || { echo "SELDON_UPLOAD_RELAY_TARGET not derived"; exit 1; }
+          echo "$out" | grep -q 'upstream-vhost: "s3.example.test"' || { echo "the storage's Host is not set"; exit 1; }
+          echo "$out" | grep -q 'auth-url: "http://seldon-mcp.seldon-mcp.svc.cluster.local:80/upload-relay/check"' \
+            || { echo "the relay does not ask the server before relaying"; exit 1; }
+          echo "$out" | grep -q 'proxy-ssl-verify: "on"' || { echo "caSecret does not turn the certificate check on"; exit 1; }
+          refused() { if helm template seldon-mcp $chart "$@" > /dev/null 2>&1; then echo "chart rendered: $*"; exit 1; fi; }
+          refused $prod --set uploadRelay.enabled=true
+          refused $prod --set uploadRelay.enabled=true --set uploadRelay.endpoint=https://s3.example.test --set uploadRelay.bucket=uploads
+          refused $prod $relay --set ingress.tls.enabled=false
+          refused $prod $relay --set config.SELDON_UPLOAD_RELAY_TARGET=https://elsewhere/bucket
+          refused $relay
 

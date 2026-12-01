@@ -16,6 +16,16 @@ Any client can also send its own Neuralk API key, for example:
 Watch the certificate and the rollout:
 
   kubectl -n {{ .Release.Namespace }} get certificate,pods
+{{- if .Values.uploadRelay.enabled }}
+
+Upload relay:  PUT {{ $publicUrl }}/{{ .Values.uploadRelay.bucket }}/... is passed on to
+               https://{{ .Values.uploadRelay.endpoint }}/{{ .Values.uploadRelay.bucket }}/...
+create_upload hands its presigned URLs out on the first address: a sandbox
+with a network allowlist needs {{ .Values.ingress.host }} and nothing else.
+{{- if not .Values.uploadRelay.caSecret }}
+The storage's certificate is not checked (uploadRelay.caSecret is empty).
+{{- end }}
+{{- end }}
 {{- else }}
 
 No ingress. Reach the server inside the cluster at

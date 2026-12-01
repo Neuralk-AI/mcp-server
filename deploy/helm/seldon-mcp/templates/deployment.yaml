@@ -33,6 +33,25 @@ volume every pod sees.
 {{- if and .Values.ingress.enabled .Values.ingress.host .Values.config.SELDON_PUBLIC_URL (not (contains .Values.ingress.host .Values.config.SELDON_PUBLIC_URL)) }}
 {{- fail (printf "config.SELDON_PUBLIC_URL (%s) does not name ingress.host (%s): download links would point at a host this release does not serve. Leave SELDON_PUBLIC_URL empty to derive it from the ingress." .Values.config.SELDON_PUBLIC_URL .Values.ingress.host) }}
 {{- end }}
+{{/*
+The upload relay is an Ingress and a setting of the server that must describe
+the same storage address: both come from uploadRelay, and neither is rendered
+from a half-filled one.
+*/}}
+{{- if .Values.uploadRelay.enabled }}
+{{- if not (and .Values.ingress.enabled .Values.ingress.tls.enabled) }}
+{{- fail "uploadRelay.enabled is true but the ingress, or its TLS, is off: the relay is a path of that ingress, and a presigned URL must not travel over plain HTTP." }}
+{{- end }}
+{{- if or (not .Values.uploadRelay.endpoint) (not .Values.uploadRelay.bucket) }}
+{{- fail "uploadRelay.enabled is true but uploadRelay.endpoint or uploadRelay.bucket is empty: name the storage host and the upload bucket the prediction API presigns for." }}
+{{- end }}
+{{- if or (contains "/" .Values.uploadRelay.endpoint) (contains "/" .Values.uploadRelay.bucket) }}
+{{- fail (printf "uploadRelay.endpoint (%s) is a host name and uploadRelay.bucket (%s) a bucket name: no scheme, no path." .Values.uploadRelay.endpoint .Values.uploadRelay.bucket) }}
+{{- end }}
+{{- if hasKey .Values.config "SELDON_UPLOAD_RELAY_TARGET" }}
+{{- fail "config.SELDON_UPLOAD_RELAY_TARGET is set and so is uploadRelay.enabled: the chart derives that setting from uploadRelay, remove it from config." }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -114,6 +133,10 @@ spec:
             {{- if and (not .Values.config.SELDON_PUBLIC_URL) $publicUrl }}
             - name: SELDON_PUBLIC_URL
               value: {{ $publicUrl | quote }}
+            {{- end }}
+            {{- if .Values.uploadRelay.enabled }}
+            - name: SELDON_UPLOAD_RELAY_TARGET
+              value: {{ printf "https://%s/%s" .Values.uploadRelay.endpoint .Values.uploadRelay.bucket | quote }}
             {{- end }}
           {{- if .Values.existingSecret }}
           envFrom:
