@@ -41,6 +41,17 @@ ingress:
     # The issuer the rest of the Neuralk platform uses (DNS-01, Cloudflare).
     cert-manager.io/cluster-issuer: letsencrypt-prod-cloudflare
 
+# Presigned uploads through mcp.neuralk.ai itself: a sandbox with a network
+# allowlist (Claude's code execution) then has this one host to allow, not the
+# storage's as well (deploy/README.md, step 2c). Uncomment once the image
+# pinned above has the relay's check (/upload-relay/check) and the
+# seldon-mcp-storage-ca Secret exists, then `helm upgrade`.
+# uploadRelay:
+#   enabled: true
+#   endpoint: s3.fr-par.scw.cloud
+#   bucket: neuralk-prod-client-uploads
+#   caSecret: seldon-mcp/seldon-mcp-storage-ca
+
 # Keep the server off the GPU machines. `k8s.scw.cloud/gpu` is Kapsule's own
 # label, present on every GPU node and on nothing else, so DoesNotExist means
 # "any CPU node" and survives pools being added or renamed.

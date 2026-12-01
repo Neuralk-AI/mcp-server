@@ -82,6 +82,36 @@ ingress:
     enabled: true
     secretName: seldon-mcp-tls
 
+# The upload relay. The tools are called through the MCP connection, but the
+# PUT of create_upload is sent by code the client runs, and a code-execution
+# sandbox with a network allowlist (Claude's) only reaches the hosts its
+# administrator named. Presigned URLs point at the object storage: a second
+# host to allow, and one shared by every bucket of that provider.
+#
+# With the relay on, the ingress passes PUT https://<ingress.host>/<bucket>/...
+# straight on to the storage and create_upload hands its URLs out on that
+# address: the sandbox needs this server's host and nothing else. The bytes go
+# through nginx, never through the server, which is only asked whether the
+# method is PUT (/upload-relay/check): a presigned GET relayed from this origin
+# would serve a user's file next to the sign-in page.
+#
+# Needs the nginx ingress above, with TLS, and a storage addressed path-style
+# (https://<endpoint>/<bucket>/<key>), which is what the prediction API signs.
+uploadRelay:
+  enabled: false
+  # Host of the storage endpoint the prediction API presigns for, e.g.
+  # s3.fr-par.scw.cloud.
+  endpoint: ""
+  # Its upload bucket. Nothing else of the endpoint is relayed.
+  bucket: ""
+  # Largest PUT accepted. S3 caps a single PUT, and a multipart part, at 5 GiB.
+  maxBodySize: 5g
+  # "namespace/name" of a Secret whose ca.crt nginx checks the storage's
+  # certificate against (a public CA bundle does it). Empty, the connection to
+  # the storage is encrypted but its certificate is not checked, which is how
+  # nginx treats any HTTPS backend unless told otherwise.
+  caSecret: ""
+
 # Where /downloads files live. An emptyDir by default — private to each pod,
 # which is why replicaCount is 1 unless a shared (ReadWriteMany) claim is named.
 downloads:

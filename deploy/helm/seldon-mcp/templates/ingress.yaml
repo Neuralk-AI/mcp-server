@@ -1,7 +1,9 @@
 {{- if .Values.ingress.enabled }}
 {{/*
-The single public entry point: the MCP endpoint at / and /mcp, the probes at
+The server's public entry point: the MCP endpoint at / and /mcp, the probes at
 /healthz, the single-use prediction files at /downloads. One host, one backend.
+The upload relay, when on, is a second Ingress on the same host for the one
+path that goes to the storage instead (upload-relay.yaml).
 */}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress

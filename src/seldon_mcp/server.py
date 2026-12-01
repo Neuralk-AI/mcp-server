@@ -12,6 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import anyio
 import click
@@ -497,7 +498,79 @@ async def _attach_download(ctx: Context, result: dict, predictions: list, probab
     result["download_url"] = f"{base_url.rstrip('/')}/downloads/{token}"
     result["download_note"] = (
         f"All {len(predictions)} predictions as CSV. Single-use link; expires in "
-        f"{store.ttl_seconds // 60} min or when downloaded."
+        f"{store.ttl_seconds // 60} min or when downloaded. {_allowlist_note(result['download_url'])}"
+    )
+
+
+# --- Upload relay ---
+#
+# The tools are called through the MCP connection, but two things are fetched
+# by code the client runs: the PUT of create_upload and the download links. A
+# code-execution sandbox with a network allowlist (Claude's) only reaches the
+# hosts its administrator named. Presigned URLs point at the object storage: a
+# second host to allow, and one shared by every bucket of that provider. With a
+# relay in front of this server (the chart's uploadRelay: the ingress passes
+# PUT <public URL>/<bucket>/... on to the storage), create_upload hands the
+# URLs out on the server's own address instead, and that host is the only one
+# to allow. The signature covers the path and the query, which are kept as
+# they are, and the storage's Host header, which the relay puts back.
+
+
+def _upload_relay(config: SeldonConfig) -> tuple[str, str] | None:
+    """The storage origin and the URL prefix the upload relay serves, if it is usable.
+
+    Args:
+        config: The server configuration.
+
+    Returns:
+        ``(origin, prefix)``, e.g. ``("https://s3.example", "https://s3.example/bucket/")``,
+        or None when no relay is configured or the setting cannot be used: no
+        public URL to hand out, or a target that names no bucket (relaying a
+        whole storage endpoint would open every bucket of it).
+    """
+    target = (config.seldon_upload_relay_target or "").strip().rstrip("/")
+    if not target or not config.public_url:
+        return None
+    parts = urlsplit(target)
+    if parts.scheme not in ("http", "https") or not parts.netloc or not parts.path.strip("/") or parts.query:
+        return None
+    return f"{parts.scheme}://{parts.netloc}", f"{target}/"
+
+
+def _relay_upload_url(url: str, config: SeldonConfig) -> str:
+    """Move a presigned storage URL onto this server's upload relay, if it has one.
+
+    Args:
+        url: A presigned URL from the prediction API.
+        config: The server configuration.
+
+    Returns:
+        The same path and query on the public address when the URL is under
+        ``seldon_upload_relay_target``. Otherwise the URL unchanged: no relay,
+        or a URL the relay does not serve (another bucket or endpoint), which
+        still works for a client that can reach the storage itself.
+    """
+    relay = _upload_relay(config)
+    if relay is None:
+        return url
+    origin, prefix = relay
+    if not url.startswith(prefix):
+        # The host only: the rest of a presigned URL is a credential.
+        logger.warning(
+            "Presigned URL on %s is not under SELDON_UPLOAD_RELAY_TARGET; handed out as is",
+            urlsplit(url).hostname,
+        )
+        return url
+    return f"{(config.public_url or '').rstrip('/')}{url[len(origin):]}"
+
+
+def _allowlist_note(url: str) -> str:
+    """What a client has to know to reach ``url`` from a sandbox with a network allowlist."""
+    host = urlsplit(url).hostname or "The host of the URL"
+    return (
+        f"{host} is reached by code, not through a tool call: a sandbox with a network allowlist "
+        "(Claude's code execution) must have that host on it, or the request fails with a DNS or "
+        "connection error."
     )
 
 
@@ -787,6 +860,10 @@ async def create_upload(ctx: Context, num_parts: int = 1) -> str:
     PUT it to the returned url(s) (capturing each ETag), then call complete_upload,
     then predict(dataset_key). See the `drop_and_predict` prompt for the full recipe.
 
+    The PUT is sent by your code, not through a tool call: in a sandbox with a
+    network allowlist, the host of the URL (`upload_host` in the response) must be
+    on it. If it is not, upload_data and predict_from_data take the CSV inline.
+
     Args:
         num_parts: Number of upload parts. Use 1 for archives under 5GB (a single
             PUT); use more only for very large multipart uploads.
@@ -795,7 +872,8 @@ async def create_upload(ctx: Context, num_parts: int = 1) -> str:
     build) and `recipe` (ready-to-run Python with the presigned URL filled in), so
     you do not need this server's source code to perform the upload.
 
-    Returns {dataset_key, upload_id, parts, expires_seconds, archive_spec, recipe, next_steps}.
+    Returns {dataset_key, upload_id, parts, upload_host, network_access, expires_seconds,
+    archive_spec, recipe, next_steps}.
     """
     config = _get_config(ctx)
     req_key = _get_request_api_key(ctx)
@@ -807,7 +885,9 @@ async def create_upload(ctx: Context, num_parts: int = 1) -> str:
             base_url=config.neuralk_prediction_url, api_key=api_key,
             upload_id=init["upload_id"], key=key, part_count=num_parts,
         )
-        parts = signed.get("parts") or []
+        parts = [
+            {**part, "url": _relay_upload_url(part["url"], config)} for part in signed.get("parts") or []
+        ]
         first_url = parts[0]["url"] if parts else "<presigned url>"
         recipe = (
             "pip install numpy pandas zstandard\n\n"
@@ -820,6 +900,12 @@ async def create_upload(ctx: Context, num_parts: int = 1) -> str:
             "dataset_key": key,
             "upload_id": init["upload_id"],
             "parts": parts,
+            "upload_host": urlsplit(first_url).hostname,
+            "network_access": (
+                f"{_allowlist_note(first_url)} An administrator of the client adds the host in its "
+                "code-execution network settings. Without it, use upload_data or predict_from_data, "
+                "which take the CSV inline."
+            ),
             "expires_seconds": signed.get("expires_seconds"),
             "archive_spec": _UPLOAD_ARCHIVE_SPEC,
             "recipe": recipe,
@@ -980,7 +1066,10 @@ def drop_and_predict(file_path: str, target_column: str) -> str:
         "predictions (decoded back to the original labels).\n\n"
         "For very large files, request more parts from `create_upload` and PUT each part "
         "(min 5MB each) to its URL. For a small dataset you can skip all this and call "
-        "`predict_from_data` with the CSV text inline instead."
+        "`predict_from_data` with the CSV text inline instead.\n\n"
+        "If the PUT in step 2 fails with a DNS or connection error, the sandbox has a network "
+        "allowlist without the upload host (`upload_host` in the `create_upload` response): say "
+        "which host to allow, or fall back to `predict_from_data`."
     )
 
 
@@ -1008,6 +1097,29 @@ async def download_predictions(request: Request) -> Response:
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="predictions.csv"'},
     )
+
+
+UPLOAD_RELAY_CHECK_PATH = "/upload-relay/check"
+
+
+@mcp.custom_route(UPLOAD_RELAY_CHECK_PATH, methods=["GET"])
+async def upload_relay_check(request: Request) -> Response:
+    """Tell the upload relay whether to pass a request on to the storage: PUT only.
+
+    The ingress asks before it relays anything (nginx ``auth_request``, set by
+    the chart's ``uploadRelay``) and names the client's method in
+    ``X-Original-Method``, a header it sets itself. The relay exists for
+    uploads. A presigned GET passed through it would serve a file a user
+    uploaded from this server's own origin, the one that holds the sign-in page
+    and its cookie, so everything but PUT is refused. Without a usable relay
+    configured, everything is.
+    """
+    config = _lifespan_config
+    if config is None or _upload_relay(config) is None:
+        return PlainTextResponse("No upload relay on this server.", status_code=403)
+    if request.headers.get("x-original-method", "").upper() != "PUT":
+        return PlainTextResponse("The upload relay only takes PUT.", status_code=403)
+    return Response(status_code=204)
 
 
 class RequireClientKeyMiddleware:
@@ -1166,7 +1278,8 @@ def build_http_app(
 
     Serves the Streamable HTTP MCP endpoint at ``/mcp`` and at ``/`` (so a
     client given either the bare host or the ``/mcp`` URL works), ``/healthz``
-    for probes and ``/downloads/<token>`` for large prediction sets. With
+    for probes, ``/downloads/<token>`` for large prediction sets and
+    ``/upload-relay/check`` for the ingress's upload relay. With
     ``require_client_api_key`` set, MCP requests without a key are refused.
     With ``seldon_oauth_secret`` set, the server is also its own OAuth
     authorization server (``seldon_mcp.oauth``) and requests without
@@ -1267,6 +1380,18 @@ def _serve_streamable_http(
         host, port, stateless, json_response, bool(_lifespan_config and _lifespan_config.require_client_api_key),
         "off" if _oauth is None else ("Neuralk account or API key" if _oauth.neuralk_sign_in else "API key"),
     )
+    config = _lifespan_config
+    if config is not None and config.seldon_upload_relay_target:
+        if _upload_relay(config) is None:
+            logger.warning(
+                "SELDON_UPLOAD_RELAY_TARGET is set but not used: it needs SELDON_PUBLIC_URL and the form "
+                "https://<storage endpoint>/<bucket>. Presigned URLs are handed out as the API returns them."
+            )
+        else:
+            logger.info(
+                "Upload relay: presigned URLs under %s are handed out on %s",
+                config.seldon_upload_relay_target, config.public_url,
+            )
     uvicorn.run(
         app,
         host=host,

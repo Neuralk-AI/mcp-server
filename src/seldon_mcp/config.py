@@ -26,6 +26,14 @@ class SeldonConfig(BaseSettings):
     # Public base URL of this server, e.g. https://mcp.neuralk.ai. Download
     # links are built from it; empty = derive from each request's own URL.
     seldon_public_url: str | None = None
+    # Presigned uploads through this server's own address. The storage address
+    # the prediction API presigns for, endpoint and bucket, e.g.
+    # https://s3.fr-par.scw.cloud/neuralk-prod-client-uploads. Set when a relay
+    # in front of this server passes PUT <SELDON_PUBLIC_URL>/<bucket>/... on to
+    # that address (the chart's uploadRelay): create_upload then hands out URLs
+    # on the public address, so a code-execution sandbox with a network
+    # allowlist has one host to allow. Needs SELDON_PUBLIC_URL.
+    seldon_upload_relay_target: str | None = None
     # API-key validation against the neuralk-saas auth API (GET /api/v1/auth/whoami).
     # base URL reuses neuralk_prediction_url (same host).
     skip_api_key_validation: bool = False

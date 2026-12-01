@@ -17,8 +17,10 @@ from seldon_mcp.server import (
     VALID_MODEL_NAMES,
     VALID_TASK_TYPES,
     _predictions_csv,
+    _relay_upload_url,
     _resolve_api_key,
     _sanitize_error,
+    _upload_relay,
     _validate_params,
     complete_upload,
     create_upload,
@@ -395,6 +397,39 @@ class TestPresignedTools:
         assert out["parts"][0]["url"].startswith("https://s3.example/put")
         assert "https://s3.example/put" in out["recipe"]  # presigned URL injected into recipe
         assert out["dataset_key"].endswith(".tar.zst")
+        # The host a sandbox has to be allowed to reach, named for the client.
+        assert out["upload_host"] == "s3.example"
+        assert "s3.example" in out["network_access"]
+        assert "predict_from_data" in out["network_access"]
+
+    async def test_create_upload_hands_urls_out_on_the_relay(self, monkeypatch):
+        storage = "https://s3.example/uploads/org/auto/x.tar.zst"
+
+        async def fake_init(**k):
+            return {"upload_id": "u1", "key": k["key"]}
+
+        async def fake_sign(**k):
+            return {"parts": [{"part_number": 1, "url": f"{storage}?partNumber=1&X-Amz-Signature=a%2Fb"},
+                              {"part_number": 2, "url": f"{storage}?partNumber=2&X-Amz-Signature=c%2Fd"}],
+                    "expires_seconds": 3600}
+
+        monkeypatch.setattr(server, "multipart_init", fake_init)
+        monkeypatch.setattr(server, "multipart_sign", fake_sign)
+        config = SeldonConfig(
+            neuralk_api_key="nk_test", skip_api_key_validation=True,
+            seldon_public_url="https://mcp.example", seldon_upload_relay_target="https://s3.example/uploads",
+        )
+        out = json.loads(await create_upload(_ctx(config), num_parts=2))
+        relayed = "https://mcp.example/uploads/org/auto/x.tar.zst"
+        assert [p["url"] for p in out["parts"]] == [
+            f"{relayed}?partNumber=1&X-Amz-Signature=a%2Fb",
+            f"{relayed}?partNumber=2&X-Amz-Signature=c%2Fd",
+        ]
+        assert [p["part_number"] for p in out["parts"]] == [1, 2]
+        assert out["upload_host"] == "mcp.example"
+        assert "mcp.example" in out["network_access"]
+        # The storage's own address appears nowhere in what the client is told to use.
+        assert "s3.example" not in json.dumps({k: out[k] for k in ("parts", "recipe", "network_access", "next_steps")})
 
     async def test_create_upload_403_gets_terms_hint(self, monkeypatch):
         from seldon_mcp.prediction_client import PredictionAPIError
@@ -422,6 +457,71 @@ class TestPresignedTools:
         assert out["location"] == "s3://bucket/x"
 
 
+# --- Upload relay: presigned URLs on the server's own address ---
+
+
+class TestRelayUploadUrl:
+    SIGNED = (
+        "https://s3.example/uploads/0000-org/auto/abc.tar.zst?partNumber=1&uploadId=U"
+        "&X-Amz-Credential=AK%2F20260101%2Ffr-par%2Fs3%2Faws4_request&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef"
+    )
+
+    def _config(self, **overrides):
+        settings = {"seldon_public_url": "https://mcp.example", "seldon_upload_relay_target": "https://s3.example/uploads"}
+        return SeldonConfig(_env_file=None, **{**settings, **overrides})
+
+    def test_only_the_origin_changes(self):
+        # The signature covers the path and the query: both must come out byte for byte.
+        relayed = _relay_upload_url(self.SIGNED, self._config())
+        assert relayed == self.SIGNED.replace("https://s3.example", "https://mcp.example")
+
+    def test_trailing_slashes_in_the_settings_do_not_matter(self):
+        config = self._config(
+            seldon_public_url="https://mcp.example/", seldon_upload_relay_target="https://s3.example/uploads/"
+        )
+        assert _relay_upload_url(self.SIGNED, config) == self.SIGNED.replace("https://s3.example", "https://mcp.example")
+
+    def test_no_relay_configured_leaves_the_url_alone(self):
+        assert _relay_upload_url(self.SIGNED, self._config(seldon_upload_relay_target=None)) == self.SIGNED
+
+    def test_no_public_url_leaves_the_url_alone(self):
+        assert _relay_upload_url(self.SIGNED, self._config(seldon_public_url=None)) == self.SIGNED
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://s3.example/other-bucket/k?X-Amz-Signature=x",  # another bucket of the same storage
+            "https://s3.example/uploads-archive/k?X-Amz-Signature=x",  # a bucket whose name starts the same
+            "https://s3.elsewhere/uploads/k?X-Amz-Signature=x",  # another storage
+            "https://uploads.s3.example/k?X-Amz-Signature=x",  # virtual-hosted style: not what the relay serves
+            "http://s3.example/uploads/k?X-Amz-Signature=x",  # another scheme
+        ],
+    )
+    def test_a_url_the_relay_does_not_serve_is_left_alone(self, url):
+        assert _relay_upload_url(url, self._config()) == url
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "https://s3.example",  # no bucket: would relay every bucket of the storage
+            "https://s3.example/",
+            "s3.example/uploads",  # no scheme
+            "ftp://s3.example/uploads",
+            "https://s3.example/uploads?x=1",
+        ],
+    )
+    def test_an_unusable_target_is_no_relay(self, target):
+        config = self._config(seldon_upload_relay_target=target)
+        assert _upload_relay(config) is None
+        assert _relay_upload_url(self.SIGNED, config) == self.SIGNED
+
+    def test_the_signed_url_is_not_logged(self, caplog):
+        with caplog.at_level("WARNING", logger="seldon_mcp"):
+            _relay_upload_url("https://s3.elsewhere/uploads/k?X-Amz-Signature=secretsig", self._config())
+        assert "s3.elsewhere" in caplog.text
+        assert "secretsig" not in caplog.text
+
+
 # --- HTTP-only paths: download link + header key resolution ---
 
 
@@ -436,7 +536,9 @@ class TestAttachDownload:
         ctx = _ctx(config, request=_http_request())
         out = json.loads(await predict(ctx, dataset_key="ds1"))
         assert "/downloads/" in out["download_url"]
-        assert out["download_note"]
+        # The note names the host a sandbox has to be allowed to fetch the link from.
+        assert "Single-use link" in out["download_note"]
+        assert "test is reached by code" in out["download_note"]
 
 
 class TestKeyResolution:

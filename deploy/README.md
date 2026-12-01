@@ -18,6 +18,11 @@ challenge that starts sign-in. The server writes one kind of file — the
 single-use prediction CSVs behind `/downloads/<token>` — into an emptyDir that
 lives five minutes.
 
+With the upload relay on (step 2c), the same host also takes the presigned
+uploads and the ingress passes them on to the object storage: a client in a
+sandbox with a network allowlist then has one host to allow. The server never
+sees those bytes.
+
 Because those files are pod-local, the chart runs **one replica** and refuses
 to render more unless `downloads.existingClaim` names a ReadWriteMany volume
 every pod can see. Rollouts are gapless anyway (`maxSurge: 1`,
@@ -100,6 +105,57 @@ Neuralk values and `helm upgrade`: "Continue with Neuralk" then goes through
 the dashboard (password or magic link), and the Keycloak client and its
 secret can go.
 
+### 2c. The upload relay
+
+`create_upload` answers with presigned URLs, which the client `PUT`s its file
+to from code it runs itself. As the prediction API signs them they point at
+the storage, `s3.fr-par.scw.cloud`. A code-execution sandbox with a network
+allowlist (Claude's) cannot reach it unless its administrator allows that
+host, which is the endpoint of every Scaleway bucket of the region, not only
+ours. With `uploadRelay` on, the server hands the URLs out on `mcp.neuralk.ai`
+instead, the host the sandbox needs anyway for the download links:
+
+- A second Ingress on the same host routes `/neuralk-prod-client-uploads/` to
+  the storage (an ExternalName Service) over HTTPS, with the storage's name as
+  `Host`. A presigned URL is signed over its path, its query and that `Host`:
+  the first two are passed on as they came, no rewrite, and nginx sets the
+  third. Nothing else of the endpoint is reachable through the relay, and the
+  bytes go through nginx, not through the pod.
+- Before it relays anything, nginx asks the server (`/upload-relay/check`),
+  which lets a `PUT` through and nothing else. A presigned `GET` relayed from
+  `mcp.neuralk.ai` would serve a file a user uploaded on the origin of the
+  sign-in page.
+- The storage still decides who may write: an unsigned or altered URL gets
+  its `403`.
+
+nginx checks the storage's certificate against the authorities in a Secret,
+created once like the other two. Any public CA bundle does (macOS:
+`/etc/ssl/cert.pem`, Debian: `/etc/ssl/certs/ca-certificates.crt`). Use
+`create`, not `apply`: the bundle is larger than the annotation `apply` would
+copy it into.
+
+```bash
+kubectl -n "$NS" create secret generic seldon-mcp-storage-ca \
+  --from-file=ca.crt=/etc/ssl/cert.pem
+```
+
+Then the `uploadRelay` block of the Neuralk values, with an image that has
+`/upload-relay/check` (an older one answers `404` there, and the relay then
+refuses everything):
+
+```yaml
+uploadRelay:
+  enabled: true
+  endpoint: s3.fr-par.scw.cloud
+  bucket: neuralk-prod-client-uploads
+  caSecret: seldon-mcp/seldon-mcp-storage-ca
+```
+
+The endpoint and the bucket are the ones the prediction API uploads to. If
+they change there and not here, nothing breaks: the server only moves URLs
+that are under the address it was given, logs a warning for the others and
+hands them out as they are.
+
 ### 3. DNS
 
 `mcp.neuralk.ai` is an `A` record on Cloudflare, DNS-only (grey cloud), TTL 300,
@@ -139,6 +195,19 @@ curl -s https://mcp.neuralk.ai/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```
 
+The upload relay, without a key. Neither request writes anything:
+
+```bash
+# reaches the storage, which refuses what is not signed: 403, an S3 <Error> with AccessDenied
+curl -s -w '\n%{http_code}\n' -X PUT --data-binary x https://mcp.neuralk.ai/neuralk-prod-client-uploads/relay-check
+# anything but a PUT stops before the storage: 403, nginx's own page, no <Error>
+curl -s -w '\n%{http_code}\n' https://mcp.neuralk.ai/neuralk-prod-client-uploads/relay-check
+```
+
+Then with a key: call `create_upload` from a client. `upload_host` must be
+`mcp.neuralk.ai`, and the `recipe` it returns must upload a file (the `PUT`
+answers `200` with an `ETag`).
+
 Then, from a client: `claude mcp add --transport http seldon https://mcp.neuralk.ai/mcp --header "x-neuralk-api-key: $NEURALK_API_KEY"`
 and call `list_models`. For sign-in, add `https://mcp.neuralk.ai/mcp` as a
 custom connector in Claude (Settings → Connectors), press Connect, and go
@@ -170,3 +239,18 @@ through "Continue with Neuralk".
   values. The chart's default is 3600 s.
 - **`401` for a key that works in the SDK**: the key check goes to
   `NEURALK_PREDICTION_URL/api/v1/auth/whoami`; check that URL from the pod.
+- **An upload through the relay fails.** The status says where:
+  - `403` with an S3 `<Error>` body: the storage refused the URL (expired,
+    altered, or signed for another key). The relay did its part.
+  - `403` with nginx's page: the request was not a `PUT`.
+  - `500`: the server did not answer `/upload-relay/check` with `204` or
+    `403`. The pod is down, or its image predates the relay.
+  - `502`: nginx could not reach the storage, or its certificate did not check
+    out against the `caSecret` bundle (the ingress controller's log says
+    `certificate verify error`).
+  - `503`: the Secret named by `uploadRelay.caSecret` does not exist.
+  - `413`: the file is larger than `uploadRelay.maxBodySize`; a multipart
+    upload (`create_upload(num_parts=...)`) splits it.
+- **`create_upload` still returns `s3.fr-par.scw.cloud` URLs with the relay
+  on**: the prediction API signs for another endpoint or bucket than
+  `uploadRelay` names. The pod logs `not under SELDON_UPLOAD_RELAY_TARGET`.

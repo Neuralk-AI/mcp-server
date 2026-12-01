@@ -190,6 +190,50 @@ class TestBuildHttpApp:
         assert mcp.settings.json_response is True
 
 
+# --- the upload relay's gate ---
+
+
+class TestUploadRelayCheck:
+    """What the ingress asks before it relays a request to the storage."""
+
+    def _client(self, fresh_state, **settings) -> TestClient:
+        _init_state(SeldonConfig(_env_file=None, seldon_download_dir=str(fresh_state), **settings))
+        return TestClient(build_http_app("0.0.0.0", 8000))
+
+    def _relay(self, fresh_state) -> TestClient:
+        return self._client(
+            fresh_state,
+            require_client_api_key=True,
+            seldon_public_url="https://mcp.example",
+            seldon_upload_relay_target="https://s3.example/uploads",
+        )
+
+    def test_put_is_let_through_without_credentials(self, fresh_state):
+        # The presigned URL is the credential, and the storage is who checks it.
+        response = self._relay(fresh_state).get("/upload-relay/check", headers={"X-Original-Method": "PUT"})
+        assert response.status_code == 204
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "DELETE", "POST", "OPTIONS", ""])
+    def test_any_other_method_is_refused(self, fresh_state, method):
+        # A presigned GET relayed from this origin would serve a user's file next to the sign-in page.
+        response = self._relay(fresh_state).get("/upload-relay/check", headers={"X-Original-Method": method})
+        assert response.status_code == 403
+
+    def test_a_request_that_names_no_method_is_refused(self, fresh_state):
+        assert self._relay(fresh_state).get("/upload-relay/check").status_code == 403
+
+    def test_without_a_relay_everything_is_refused(self, fresh_state):
+        client = self._client(fresh_state, seldon_public_url="https://mcp.example")
+        assert client.get("/upload-relay/check", headers={"X-Original-Method": "PUT"}).status_code == 403
+
+    def test_an_unusable_relay_setting_refuses_everything(self, fresh_state):
+        # A target without a bucket would open every bucket of the storage.
+        client = self._client(
+            fresh_state, seldon_public_url="https://mcp.example", seldon_upload_relay_target="https://s3.example"
+        )
+        assert client.get("/upload-relay/check", headers={"X-Original-Method": "PUT"}).status_code == 403
+
+
 # --- the import warmer ---
 
 

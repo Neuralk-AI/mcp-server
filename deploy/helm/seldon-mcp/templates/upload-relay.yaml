@@ -1,0 +1,78 @@
+{{- if .Values.uploadRelay.enabled }}
+{{- $fullname := include "seldon-mcp.fullname" . }}
+{{- $endpoint := .Values.uploadRelay.endpoint }}
+{{/*
+The upload relay (values.yaml, uploadRelay): the storage endpoint as a Service
+the ingress can name, and a second Ingress on the same host that passes
+/<bucket>/ on to it.
+
+The path is not rewritten and no regular expression is involved: a presigned
+URL is signed over its path, its query and the storage's Host header, so the
+relay forwards the first two as they came and sets the third (upstream-vhost).
+Only the bucket's prefix is routed here; everything else on the host still goes
+to the server.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-upload-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "seldon-mcp.labels" . | nindent 4 }}
+spec:
+  type: ExternalName
+  externalName: {{ $endpoint | quote }}
+  ports:
+    - name: https
+      port: 443
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-upload-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "seldon-mcp.labels" . | nindent 4 }}
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+    # What the signature was computed for, and the name the storage's
+    # certificate is served (and, with a caSecret, checked) under.
+    nginx.ingress.kubernetes.io/upstream-vhost: {{ $endpoint | quote }}
+    nginx.ingress.kubernetes.io/proxy-ssl-server-name: "on"
+    nginx.ingress.kubernetes.io/proxy-ssl-name: {{ $endpoint | quote }}
+    {{- if .Values.uploadRelay.caSecret }}
+    nginx.ingress.kubernetes.io/proxy-ssl-secret: {{ .Values.uploadRelay.caSecret | quote }}
+    nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"
+    nginx.ingress.kubernetes.io/proxy-ssl-verify-depth: "3"
+    {{- end }}
+    # PUT only: the server answers 204 for a PUT and 403 for anything else,
+    # from the method nginx reports in X-Original-Method.
+    nginx.ingress.kubernetes.io/auth-url: {{ printf "http://%s.%s.svc.cluster.local:%v/upload-relay/check" $fullname .Release.Namespace .Values.service.port | quote }}
+    nginx.ingress.kubernetes.io/auth-method: "GET"
+    # Streamed to the storage as it arrives, not spooled to the ingress's disk.
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: {{ .Values.uploadRelay.maxBodySize | quote }}
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  # The same host and certificate as the server's Ingress. Named here too:
+  # nginx redirects plain HTTP to HTTPS only for the paths of an Ingress that
+  # has a tls section, and a presigned URL must not travel in the clear.
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ .Values.ingress.tls.secretName }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: {{ printf "/%s/" .Values.uploadRelay.bucket }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-upload-relay
+                port:
+                  number: 443
+{{- end }}
